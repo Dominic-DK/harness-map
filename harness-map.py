@@ -20,7 +20,9 @@ from __future__ import annotations
 import argparse
 import ast
 import glob
+import hashlib
 import json
+import logging
 import operator
 import os
 import re
@@ -29,6 +31,102 @@ import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any, TypedDict
+
+SCHEMA_VERSION = "2.0"
+logger = logging.getLogger("harness_map")
+
+
+class HarnessMeta(TypedDict, total=False):
+    tool: str
+    schema_version: str
+    generated_at: str
+    claude_code: str | None
+    home: str
+    spawn_rules_source: str
+    duration_ms: int
+
+
+class RuntimeLayerSummary(TypedDict, total=False):
+    present: bool
+    instruction_file: str | None
+    instruction_lines: int
+    skills: list[str]
+    mcp_servers: list[str]
+    hook_events: list[str]
+    model: str | None
+    sandbox_mode: str | None
+
+
+class SkillSyncSummary(TypedDict):
+    linked_shared: list[dict[str, Any]]
+    duplicated_identical: list[dict[str, Any]]
+    drifted_copies: list[dict[str, Any]]
+    single_runtime: list[dict[str, Any]]
+
+
+class MultiRuntimeReport(TypedDict):
+    global_layers: dict[str, RuntimeLayerSummary]
+    project_layers: list[dict[str, Any]]
+    skill_sync: SkillSyncSummary
+
+
+class HarnessPayload(TypedDict):
+    meta: HarnessMeta
+    unreadable: list[str]
+    spawn_rules: dict[str, Any]
+    spawn_notes: dict[str, str]
+    locations: list[dict[str, Any]]
+    scorecard: dict[str, Any]
+    maturity: dict[str, Any]
+    probes: list[dict[str, Any]]
+    usage: list[dict[str, Any]]
+    ecosystems: MultiRuntimeReport
+
+
+HARNESS_OUTPUT_SCHEMA: dict[str, Any] = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "title": "harness-map output payload",
+    "type": "object",
+    "required": [
+        "meta",
+        "unreadable",
+        "spawn_rules",
+        "spawn_notes",
+        "locations",
+        "scorecard",
+        "maturity",
+        "probes",
+        "usage",
+        "ecosystems",
+    ],
+    "properties": {
+        "meta": {
+            "type": "object",
+            "required": ["tool", "schema_version", "generated_at", "home"],
+            "properties": {
+                "tool": {"const": "harness-map"},
+                "schema_version": {"type": "string"},
+                "generated_at": {"type": "string"},
+                "claude_code": {"type": ["string", "null"]},
+                "home": {"type": "string"},
+                "duration_ms": {"type": "integer", "minimum": 0},
+            },
+        },
+        "unreadable": {"type": "array", "items": {"type": "string"}},
+        "spawn_rules": {"type": "object"},
+        "spawn_notes": {"type": "object"},
+        "locations": {"type": "array", "items": {"type": "object"}},
+        "scorecard": {"type": "object"},
+        "maturity": {"type": "object"},
+        "probes": {"type": "array", "items": {"type": "object"}},
+        "usage": {"type": "array", "items": {"type": "object"}},
+        "ecosystems": {
+            "type": "object",
+            "required": ["global_layers", "project_layers", "skill_sync"],
+        },
+    },
+}
 
 HOME = Path.home()
 CLAUDE = HOME / ".claude"
@@ -2022,8 +2120,245 @@ def probe_plan() -> str:
     return "\n".join(out)
 
 
+def _list_skills_in(skills_dir: Path) -> list[str]:
+    if not skills_dir.is_dir():
+        return []
+    out: list[str] = []
+    try:
+        for child in sorted(skills_dir.iterdir()):
+            if child.is_dir() and (child / "SKILL.md").is_file():
+                out.append(child.name)
+    except PermissionError:
+        UNREADABLE.append(str(skills_dir))
+    except OSError:
+        pass
+    return out
+
+
+def _read_codex_toml_meta(cfg_path: Path) -> tuple[str | None, str | None, list[str]]:
+    """Extract only model, sandbox_mode, and MCP server section names from config.toml (no secrets)."""
+    if not cfg_path.is_file():
+        return None, None, []
+    try:
+        text = cfg_path.read_text(encoding="utf-8", errors="ignore")
+    except PermissionError:
+        UNREADABLE.append(str(cfg_path))
+        return None, None, []
+    except OSError:
+        return None, None, []
+    model: str | None = None
+    sandbox_mode: str | None = None
+    mcp_names: list[str] = []
+    in_root = True
+    for raw in text.splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("["):
+            in_root = False
+            m = re.match(r"""^\[mcp_servers\.(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_\-]+))(?:\]|\.)""", line)
+            if m:
+                srv = m.group(1) or m.group(2) or m.group(3)
+                if srv and srv not in mcp_names:
+                    mcp_names.append(srv)
+            continue
+        if in_root and "=" in line:
+            lhs, rhs = [p.strip() for p in line.split("=", 1)]
+            val = rhs.strip("\"'")
+            if lhs == "model":
+                model = val
+            elif lhs == "sandbox_mode":
+                sandbox_mode = val
+    return model, sandbox_mode, sorted(mcp_names)
+
+
+def _sha256_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    except OSError:
+        return ""
+
+
+def collect_multi_runtime(cwds: list[Path], home: Path) -> MultiRuntimeReport:
+    """Read-only multi-runtime harness inventory (Claude, Codex, Gemini, shared .agents) with zero secrets."""
+    claude_dir = home / ".claude"
+    codex_dir = home / ".codex"
+    gemini_dir = home / ".gemini"
+    agents_dir = home / ".agents"
+
+    claude_json = read_json(home / ".claude.json")
+    claude_md = claude_dir / "CLAUDE.md"
+    codex_md = codex_dir / "AGENTS.md"
+    codex_model, codex_sandbox, codex_mcps = _read_codex_toml_meta(codex_dir / "config.toml")
+    gemini_md = gemini_dir / "GEMINI.md"
+    gemini_settings = read_json(gemini_dir / "settings.json")
+    gemini_mcps = sorted((gemini_settings.get("mcpServers") or {}).keys()) if isinstance(gemini_settings.get("mcpServers"), dict) else []
+    gemini_hooks = sorted((gemini_settings.get("hooks") or {}).keys()) if isinstance(gemini_settings.get("hooks"), dict) else []
+
+    global_skill_roots = {
+        "agents_shared": agents_dir / "skills",
+        "claude": claude_dir / "skills",
+        "codex": codex_dir / "skills",
+        "gemini": gemini_dir / "skills",
+    }
+    skills_by_rt = {rt: _list_skills_in(sdir) for rt, sdir in global_skill_roots.items()}
+
+    global_layers: dict[str, RuntimeLayerSummary] = {
+        "claude": {
+            "present": claude_dir.is_dir(),
+            "instruction_file": str(claude_md) if claude_md.is_file() else None,
+            "instruction_lines": lines_of(claude_md) if claude_md.is_file() else 0,
+            "skills": skills_by_rt["claude"],
+            "mcp_servers": sorted((claude_json.get("mcpServers") or {}).keys()) if isinstance(claude_json.get("mcpServers"), dict) else [],
+        },
+        "codex": {
+            "present": codex_dir.is_dir(),
+            "instruction_file": str(codex_md) if codex_md.is_file() else None,
+            "instruction_lines": lines_of(codex_md) if codex_md.is_file() else 0,
+            "skills": skills_by_rt["codex"],
+            "mcp_servers": codex_mcps,
+            "model": codex_model,
+            "sandbox_mode": codex_sandbox,
+        },
+        "gemini": {
+            "present": gemini_dir.is_dir(),
+            "instruction_file": str(gemini_md) if gemini_md.is_file() else None,
+            "instruction_lines": lines_of(gemini_md) if gemini_md.is_file() else 0,
+            "skills": skills_by_rt["gemini"],
+            "mcp_servers": gemini_mcps,
+            "hook_events": gemini_hooks,
+        },
+        "agents_shared": {
+            "present": agents_dir.is_dir(),
+            "instruction_file": None,
+            "instruction_lines": 0,
+            "skills": skills_by_rt["agents_shared"],
+            "mcp_servers": [],
+        },
+    }
+
+    # Skill sync & drift detection across global skill directories
+    skill_occurrences: dict[str, list[dict[str, Any]]] = {}
+    for rt, names in skills_by_rt.items():
+        base = global_skill_roots[rt]
+        for name in names:
+            entry = base / name
+            try:
+                resolved = str(entry.resolve())
+            except OSError:
+                resolved = str(entry)
+            skill_occurrences.setdefault(name, []).append({
+                "runtime": rt,
+                "is_symlink": entry.is_symlink(),
+                "resolved": resolved,
+                "sha256": _sha256_file(entry / "SKILL.md"),
+            })
+
+    linked_shared: list[dict[str, Any]] = []
+    duplicated_identical: list[dict[str, Any]] = []
+    drifted_copies: list[dict[str, Any]] = []
+    single_runtime: list[dict[str, Any]] = []
+    for name in sorted(skill_occurrences):
+        occ = skill_occurrences[name]
+        rts = [o["runtime"] for o in occ]
+        if len(occ) == 1:
+            single_runtime.append({"name": name, "runtimes": rts})
+            continue
+        targets = {o["resolved"] for o in occ}
+        has_unreadable = any(not o["sha256"] for o in occ)
+        hashes = {o["sha256"] for o in occ if o["sha256"]}
+        if len(targets) == 1:
+            linked_shared.append({"name": name, "runtimes": rts})
+        elif not has_unreadable and len(hashes) == 1:
+            duplicated_identical.append({"name": name, "runtimes": rts})
+        else:
+            drifted_copies.append({"name": name, "runtimes": rts, "distinct_hashes": len(hashes)})
+
+    project_layers: list[dict[str, Any]] = []
+    for c in cwds:
+        agents_md = c / "AGENTS.md"
+        gemini_proj_md = c / "GEMINI.md"
+        codex_agents_dir = c / ".codex" / "agents"
+        codex_agents_cnt = len(list(codex_agents_dir.glob("*.toml"))) if codex_agents_dir.is_dir() else 0
+        project_layers.append({
+            "cwd": str(c),
+            "codex": {
+                "agents_md_lines": lines_of(agents_md) if agents_md.is_file() else 0,
+                "agents_count": codex_agents_cnt,
+                "skills": _list_skills_in(c / ".codex" / "skills"),
+            },
+            "gemini": {
+                "gemini_md_lines": lines_of(gemini_proj_md) if gemini_proj_md.is_file() else 0,
+                "settings_present": (c / ".gemini" / "settings.json").is_file(),
+                "skills": _list_skills_in(c / ".gemini" / "skills"),
+            },
+            "agents_shared": {
+                "skills": _list_skills_in(c / ".agents" / "skills"),
+            },
+        })
+
+    return {
+        "global_layers": global_layers,
+        "project_layers": project_layers,
+        "skill_sync": {
+            "linked_shared": linked_shared,
+            "duplicated_identical": duplicated_identical,
+            "drifted_copies": drifted_copies,
+            "single_runtime": single_runtime,
+        },
+    }
+
+
+def validate_harness_payload(payload: Any) -> list[str]:
+    """Deterministically validate a harness-map JSON payload against the v2.0 contract."""
+    errors: list[str] = []
+    if not isinstance(payload, dict):
+        return ["payload root must be a JSON object"]
+    required_keys = (
+        "meta", "unreadable", "spawn_rules", "spawn_notes",
+        "locations", "scorecard", "maturity", "probes", "usage", "ecosystems",
+    )
+    for key in required_keys:
+        if key not in payload:
+            errors.append(f"missing required key: {key}")
+    meta = payload.get("meta")
+    if not isinstance(meta, dict):
+        errors.append("meta must be an object")
+    else:
+        if meta.get("tool") != "harness-map":
+            errors.append(f"meta.tool must be 'harness-map', got {meta.get('tool')!r}")
+        if not isinstance(meta.get("schema_version"), str):
+            errors.append("meta.schema_version must be a string")
+        if not isinstance(meta.get("generated_at"), str):
+            errors.append("meta.generated_at must be a string")
+        if not isinstance(meta.get("home"), str):
+            errors.append("meta.home must be a string")
+    if not isinstance(payload.get("unreadable"), list):
+        errors.append("unreadable must be a list")
+    if not isinstance(payload.get("spawn_rules"), dict):
+        errors.append("spawn_rules must be an object")
+    if not isinstance(payload.get("maturity"), dict):
+        errors.append("maturity must be an object")
+    if not isinstance(payload.get("locations"), list) or not payload.get("locations"):
+        errors.append("locations must be a non-empty list")
+    if not isinstance(payload.get("probes"), list):
+        errors.append("probes must be a list")
+    eco = payload.get("ecosystems")
+    if isinstance(eco, dict):
+        for ek in ("global_layers", "project_layers", "skill_sync"):
+            if ek not in eco:
+                errors.append(f"ecosystems missing key: {ek}")
+    elif "ecosystems" in payload:
+        errors.append("ecosystems must be an object")
+    serialized = json.dumps(payload, ensure_ascii=False)
+    if _SECRET_RE.search(serialized):
+        errors.append("unredacted secret token pattern detected in serialized payload")
+    return errors
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser()
+    t0 = time.monotonic()
+    ap = argparse.ArgumentParser(description="harness-map v2.0 — Multi-runtime harness assembly map & maturity auditor")
     ap.add_argument("--cwd", action="append", help="시작 폴더 (여러 번 가능)")
     ap.add_argument("-o", "--out", default="-")
     ap.add_argument("--days", type=int, default=SCORECARD["history_sources"]["window_days"], help="history 점검 기간(일), 기본 30")
@@ -2031,13 +2366,31 @@ def main() -> None:
                     help="집계에서 뺄 세션 id (여러 번 가능). 환경변수 CLAUDE_CODE_SESSION_ID 의 세션은 자동으로 뺀다")
     ap.add_argument("--probes", help="에이전트가 기록한 점검 결과 파일(probes.json). 같은 id 의 결과를 덮어쓰고 레벨을 다시 계산한다")
     ap.add_argument("--probe-plan", action="store_true", help="에이전트 몫 점검의 절차와 안전 규칙을 출력하고 끝낸다")
+    ap.add_argument("--print-schema", action="store_true", help="출력 JSON Schema 를 출력하고 끝낸다")
+    ap.add_argument("--validate", metavar="FILE", help="기존 harness.json 파일이 v2.0 스키마 계약을 만족하는지 검증한다")
+    ap.add_argument("--verbose", action="store_true", help="표준 오류(stderr)로 구조화 진행 로그를 출력한다")
     a = ap.parse_args()
+    if a.verbose:
+        logging.basicConfig(level=logging.INFO, format="[harness-map] %(levelname)s %(message)s")
+    if a.print_schema:
+        print(json.dumps(HARNESS_OUTPUT_SCHEMA, ensure_ascii=False, indent=2))
+        return
+    if a.validate:
+        try:
+            data = json.loads(Path(a.validate).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            print(json.dumps({"valid": False, "errors": [str(exc)]}, ensure_ascii=False))
+            raise SystemExit(2) from exc
+        errs = validate_harness_payload(data)
+        print(json.dumps({"valid": not errs, "errors": errs}, ensure_ascii=False, indent=2))
+        raise SystemExit(0 if not errs else 2)
     if os.geteuid() == 0:
         raise SystemExit("root 로 실행하지 마세요. 홈이 바뀌어 다른 사람의 하네스를 읽게 됩니다. Claude Code 를 쓰는 사용자로 실행하세요.")
     if a.probe_plan:
         print(probe_plan())
         return
     cwds = [Path(c).expanduser().resolve() for c in (a.cwd or [os.getcwd()])]
+    logger.info("scanning %d location(s)", len(cwds))
 
     user_layer = settings_layer(CLAUDE / "settings.json", "user")
     managed_layer = settings_layer(MANAGED_DIR / "managed-settings.json", "managed")
@@ -2060,9 +2413,18 @@ def main() -> None:
     maturity = score(locations)
     final_levels(maturity, probes, usage)
     maturity["probe_source"] = source | {"agent_records_merged": merged}
-    out = {
-        "meta": {"tool": "harness-map", "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"), "claude_code": ver,
-                 "home": "~", "spawn_rules_source": SPAWN_RULES_DOCS},
+    ecosystems = collect_multi_runtime(cwds, HOME)
+    duration_ms = round((time.monotonic() - t0) * 1000)
+    out: HarnessPayload = {
+        "meta": {
+            "tool": "harness-map",
+            "schema_version": SCHEMA_VERSION,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "claude_code": ver,
+            "home": "~",
+            "spawn_rules_source": SPAWN_RULES_DOCS,
+            "duration_ms": duration_ms,
+        },
         "unreadable": sorted(set(UNREADABLE)),
         "spawn_rules": SPAWN_RULES, "spawn_notes": SPAWN_NOTES,
         "locations": locations,
@@ -2070,9 +2432,14 @@ def main() -> None:
         "maturity": maturity,
         "probes": probes,
         "usage": usage,
+        "ecosystems": ecosystems,
     }
     text = json.dumps(out, ensure_ascii=False, indent=1).replace(str(HOME), "~")
     text = _SECRET_RE.sub("[redacted]", text)
+    validation_errors = validate_harness_payload(json.loads(text))
+    if validation_errors:
+        raise SystemExit("harness-map schema validation failed: " + "; ".join(validation_errors))
+    logger.info("validated v%s output in %dms", SCHEMA_VERSION, duration_ms)
     if a.out == "-":
         print(text)
     else:

@@ -39,9 +39,21 @@ python3 harness-map.py --cwd ~/work/a --cwd ~/work/b --probes probes.json -o har
 # 5. 화면을 만들고 브라우저로 연다. (Linux 는 xdg-open, Windows 는 start)
 python3 build.py harness.json
 open harness-map.html
+
+# 6. (선택) 출력 JSON 스키마 출력 및 기존 결과 파일 계약 검증
+python3 harness-map.py --print-schema
+python3 harness-map.py --validate harness.json
 ```
 
-`--cwd` 를 생략하면 현재 폴더 하나만 조사한다. 대화 기록 집계 기간은 기본 30일이며 `--days` 로 바꿀 수 있다.
+`--cwd` 를 생략하면 현재 폴더 하나만 조사한다. 대화 기록 집계 기간은 기본 30일이며 `--days` 로 바꿀 수 있다. `--verbose` 를 붙이면 표준 오류로 진행 로그를 출력한다.
+
+## v2.0 멀티 런타임 및 스킬 동기화 점검
+
+같은 장비와 시작 폴더에 함께 설치된 **Claude Code · Codex · Gemini CLI · 공용 `.agents`** 의 전역·프로젝트 지시 파일(`CLAUDE.md`, `AGENTS.md`, `GEMINI.md`), MCP 서버 이름, 전역 스킬을 읽기 전용으로 함께 수집한다.
+
+- **전역 스킬 동기화·드리프트 탐지**: `.agents`, `.claude`, `.codex`, `.gemini` 스킬 폴더 간에 심볼릭 링크로 단일 연결된 스킬(`linked_shared`), 물리 복제본(`duplicated_identical`), 내용이 서로 달라진 드리프트 사본(`drifted_copies`)을 자동으로 구분해 화면에 표시한다.
+- **출력 스키마 자동 검증**: `harness.json` 을 쓰기 전에 `validate_harness_payload` 와 비밀값 정규식 검사를 자동으로 통과시킨다.
+- **오프라인 단위 테스트**: `python3 -m unittest discover -s tests -v` 로 외부 네트워크나 모델 호출 없이 전체 추출·마스킹·드리프트 탐지·HTML 빌드를 검증할 수 있다.
 
 ## 실행할 때 알아둘 것
 

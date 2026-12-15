@@ -370,6 +370,14 @@ footer{margin-top:48px;border-top:1px solid var(--rule);padding-top:12px;font-si
     <div class="detail" id="detail" aria-live="polite"></div>
   </section>
 
+  <section class="block" id="eco-sec" aria-labelledby="eco-h" style="display:none">
+    <div class="sec-head">
+      <h2 id="eco-h">멀티 런타임 &amp; 공용 스킬 연결</h2>
+      <p>같은 장비와 시작 폴더에 함께 설치된 Claude Code · Codex · Gemini CLI · 공용 .agents 설정과 스킬 동기화 상태를 보여 준다.</p>
+    </div>
+    <div id="eco-body"></div>
+  </section>
+
   <section class="block" id="prio-sec" aria-labelledby="prio-h">
     <div class="sec-head">
       <h2 id="prio-h">규칙이 겹치는 다섯 방식</h2>
@@ -1764,10 +1772,39 @@ function renderMatLegend(){
   ];
   box.innerHTML=items.map(function(it){return '<div><svg width="42" height="18" viewBox="0 0 42 18" aria-hidden="true">'+it[1]+'</svg><span>'+it[0]+'</span></div>';}).join('');
 }
+function renderEcosystems(){
+  var sec=document.getElementById('eco-sec'), box=document.getElementById('eco-body');
+  if(!sec||!box) return;
+  var eco=D.ecosystems;
+  if(!eco||!eco.global_layers){ sec.style.display='none'; return; }
+  sec.style.display='';
+  var g=eco.global_layers, pl=(eco.project_layers||[])[S.loc]||{};
+  var rows=[
+    ['Claude Code', g.claude||{}, {lines:sum((L().context&&L().context.claude_md||[]).filter(function(x){return x.scope==='project';}),function(x){return x.lines||0;}), skills:((L().tools&&L().tools.skills)||[]).filter(function(x){return x.scope==='project';}).length}],
+    ['Codex', g.codex||{}, {lines:(pl.codex&&pl.codex.agents_md_lines)||0, skills:((pl.codex&&pl.codex.skills)||[]).length}],
+    ['Gemini CLI', g.gemini||{}, {lines:(pl.gemini&&pl.gemini.gemini_md_lines)||0, skills:((pl.gemini&&pl.gemini.skills)||[]).length}],
+    ['공용 .agents', g.agents_shared||{}, {lines:0, skills:((pl.agents_shared&&pl.agents_shared.skills)||[]).length}]
+  ];
+  var h='<table class="mx"><thead><tr><th>런타임</th><th>전역 지시 파일</th><th>전역 스킬</th><th>전역 MCP</th><th>선택 폴더 지시·스킬</th></tr></thead><tbody>';
+  rows.forEach(function(r){
+    var info=r[1], pr=r[2];
+    var gMd=info.instruction_lines?info.instruction_lines+'줄':'-';
+    var pStr=(pr.lines?pr.lines+'줄':'-')+' · 스킬 '+pr.skills+'개';
+    h+='<tr><td><b>'+esc(r[0])+'</b>'+(info.present?'':' <span class="tag">미설치</span>')+'</td><td class="num">'+esc(gMd)+'</td><td class="num">'+((info.skills||[]).length)+'개</td><td class="num">'+((info.mcp_servers||[]).length)+'개</td><td class="num">'+esc(pStr)+'</td></tr>';
+  });
+  h+='</tbody></table>';
+  var sync=eco.skill_sync||{};
+  var linked=(sync.linked_shared||[]).length, dup=(sync.duplicated_identical||[]).length, drift=(sync.drifted_copies||[]), single=(sync.single_runtime||[]).length;
+  h+='<p style="margin-top:10px;font-size:14px">전역 스킬 동기화: 공용 심볼릭 링크 <b>'+linked+'개</b> · 단독 런타임 <b>'+single+'개</b> · 동일 복제 <b>'+dup+'개</b> · 내용 어긋남(드리프트) <b>'+drift.length+'개</b>';
+  if(drift.length){ h+=' — <span style="color:var(--accent)">'+esc(drift.map(function(x){return x.name+'('+x.runtimes.join('/')+')';}).join(', '))+'</span>'; }
+  h+='</p>';
+  box.innerHTML=h;
+}
+
 /* ---------- 전체 ---------- */
 function renderAll(){
   buildCases();
-  renderMeta(); renderControls(); renderCaseline(); renderHero(); renderStage(); renderSummary(); renderDetail(); renderPrio(); renderTacit(); renderHist(); renderFoot(); renderMaturity();
+  renderMeta(); renderControls(); renderCaseline(); renderHero(); renderStage(); renderSummary(); renderDetail(); renderEcosystems(); renderPrio(); renderTacit(); renderHist(); renderFoot(); renderMaturity();
 }
 
 (function init(){
